@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: lambda-deploy-${{ github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
@@ -18,10 +22,19 @@ jobs:
       name: ${{ github.ref_name == 'prod' && 'production' || 'development' }}
 
     steps:
+
+      # ==========================================
+      # 1. Checkout repository
+      # ==========================================
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      # ==========================================
+      # 2. Configure AWS credentials
+      # ==========================================
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
@@ -30,36 +43,82 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ap-south-1
 
+      # ==========================================
+      # 3. Validate configuration
+      # ==========================================
+
+      - name: Validate Lambda configuration
+        shell: bash
+        run: |
+          set -e
+
+          CONFIG="$GITHUB_WORKSPACE/lambda-config.json"
+
+          echo "Repository: $GITHUB_WORKSPACE"
+          echo "Checking: $CONFIG"
+
+          if [ ! -f "$CONFIG" ]; then
+            echo "ERROR: lambda-config.json not found!"
+            ls -la "$GITHUB_WORKSPACE"
+            exit 1
+          fi
+
+          jq empty "$CONFIG"
+
+          if ! jq -e '.lambdas | type == "array"' "$CONFIG" > /dev/null; then
+            echo "ERROR: Invalid lambdas configuration"
+            exit 1
+          fi
+
+          echo "Lambda configuration validated successfully."
+
+      # ==========================================
+      # 4. Detect changed Lambda folders
+      # ==========================================
+
       - name: Detect changed Lambda folders
         id: changes
         shell: bash
+        env:
+          BASE: ${{ github.event.before }}
+          HEAD: ${{ github.sha }}
         run: |
-          BASE="${{ github.event.before }}"
-          HEAD="${{ github.sha }}"
+          set -e
 
-          # First push or unavailable base commit
+          # First push or missing base commit
           if [[ "$BASE" =~ ^0+$ ]] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             echo "all=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          # If config changes, deploy all Lambdas
-          if git diff --name-only "$BASE" "$HEAD" | grep -qx "lambda_config.json"; then
+          # If Lambda configuration changes, deploy all
+          if git diff --name-only "$BASE" "$HEAD" \
+            | grep -qx "lambda-config.json"; then
+
+            echo "Configuration changed. Deploying all Lambdas."
             echo "all=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
+          # Detect changed top-level Lambda folders
           FOLDERS=$(git diff --name-only "$BASE" "$HEAD" \
-            | awk -F/ 'NF > 1 {print $1}' \
+            | awk -F/ 'NF > 1 && $1 != ".github" {print $1}' \
             | sort -u)
+
+          echo "Changed Lambda folders:"
+          echo "$FOLDERS"
+
+          echo "all=false" >> "$GITHUB_OUTPUT"
 
           echo "folders<<EOF" >> "$GITHUB_OUTPUT"
           echo "$FOLDERS" >> "$GITHUB_OUTPUT"
           echo "EOF" >> "$GITHUB_OUTPUT"
 
-          echo "all=false" >> "$GITHUB_OUTPUT"
+      # ==========================================
+      # 5. Deploy changed Lambda functions
+      # ==========================================
 
-      - name: Deploy changed Lambdas
+      - name: Deploy Lambda functions
         shell: bash
         env:
           DEPLOY_ENV: ${{ github.ref_name }}
@@ -67,30 +126,41 @@ jobs:
           CHANGED_FOLDERS: ${{ steps.changes.outputs.folders }}
 
         run: |
-          set -e
+          set -euo pipefail
 
-          CONFIG="lambda_config.json"
+          CONFIG="$GITHUB_WORKSPACE/lambda-config.json"
 
-          # Validate configuration
-          jq empty "$CONFIG"
-
-          # Determine folders
+          # Determine folders to deploy
           if [ "$DEPLOY_ALL" = "true" ]; then
-            FOLDERS=$(jq -r '.lambdas[].folder' "$CONFIG")
+
+            echo "Deploying all configured Lambdas."
+
+            FOLDERS=$(jq -r \
+              '.lambdas[].folder' "$CONFIG")
+
           else
+
             FOLDERS="$CHANGED_FOLDERS"
+
           fi
 
+          # Skip if no Lambda changes
           if [ -z "$FOLDERS" ]; then
             echo "No Lambda changes detected."
             exit 0
           fi
 
+          # Deploy each Lambda
           while IFS= read -r FOLDER; do
 
             [ -z "$FOLDER" ] && continue
 
-            # Find Lambda configuration
+            echo ""
+            echo "================================"
+            echo "Processing: $FOLDER"
+            echo "================================"
+
+            # Find matching configuration
             LAMBDA=$(jq -c \
               --arg folder "$FOLDER" \
               '.lambdas[] | select(.folder == $folder)' \
@@ -105,40 +175,51 @@ jobs:
             ENABLED=$(echo "$LAMBDA" | jq -r '.enabled // true')
 
             if [ "$ENABLED" != "true" ]; then
-              echo "Skipping disabled Lambda: $FOLDER"
+              echo "Lambda disabled. Skipping: $FOLDER"
               continue
             fi
 
-            # Get environment-specific Lambda name
+            # Get environment-specific function name
             FUNCTION_NAME=$(echo "$LAMBDA" | jq -r \
               --arg env "$DEPLOY_ENV" \
               '.function_name[$env] // empty')
 
             if [ -z "$FUNCTION_NAME" ]; then
-              echo "ERROR: Missing Lambda name for $DEPLOY_ENV: $FOLDER"
+              echo "ERROR: Missing function name for $DEPLOY_ENV"
               exit 1
             fi
 
-            if [ ! -d "$FOLDER" ]; then
-              echo "ERROR: Lambda folder does not exist: $FOLDER"
+            # Check Lambda folder
+            LAMBDA_DIR="$GITHUB_WORKSPACE/$FOLDER"
+
+            if [ ! -d "$LAMBDA_DIR" ]; then
+              echo "ERROR: Lambda folder not found: $LAMBDA_DIR"
               exit 1
             fi
 
-            echo "================================"
-            echo "Deploying: $FOLDER"
-            echo "Lambda: $FUNCTION_NAME"
+            # Check that folder is not empty
+            if [ -z "$(find "$LAMBDA_DIR" -type f -print -quit)" ]; then
+              echo "ERROR: Lambda folder is empty: $FOLDER"
+              exit 1
+            fi
+
+            echo "Lambda folder: $FOLDER"
+            echo "Function name: $FUNCTION_NAME"
             echo "Environment: $DEPLOY_ENV"
-            echo "================================"
 
+            # Package Lambda
             ZIP_FILE="$RUNNER_TEMP/${FOLDER}.zip"
 
-            # Package Lambda folder
+            rm -f "$ZIP_FILE"
+
             (
-              cd "$FOLDER"
+              cd "$LAMBDA_DIR"
               zip -qr "$ZIP_FILE" .
             )
 
-            # Upload code and publish a new version
+            echo "Package created: $ZIP_FILE"
+
+            # Upload code and publish new version
             VERSION=$(aws lambda update-function-code \
               --function-name "$FUNCTION_NAME" \
               --zip-file "fileb://$ZIP_FILE" \
@@ -146,11 +227,26 @@ jobs:
               --query 'Version' \
               --output text)
 
-            # Wait for update completion
+            # Wait until update completes
             aws lambda wait function-updated \
               --function-name "$FUNCTION_NAME"
 
-            echo "Published Lambda version: $VERSION"
-            echo "Successfully deployed: $FUNCTION_NAME"
+            echo "================================"
+            echo "Deployment successful!"
+            echo "Lambda: $FUNCTION_NAME"
+            echo "Environment: $DEPLOY_ENV"
+            echo "Published version: $VERSION"
+            echo "================================"
 
           done <<< "$FOLDERS"
+
+      # ==========================================
+      # 6. Deployment summary
+      # ==========================================
+
+      - name: Deployment completed
+        if: success()
+        run: |
+          echo "Lambda deployment completed successfully."
+          echo "Branch: ${{ github.ref_name }}"
+          echo "Environment: ${{ github.ref_name == 'prod' && 'production' || 'development' }}"
