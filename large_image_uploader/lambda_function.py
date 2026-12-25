@@ -13,7 +13,7 @@ import uuid
 
 
 def lambda_handler(event, context):
-    print("started execution and updated via cli updating again,update again update again")
+    print("started execution and updated via cli")
     # setup api_keys, bucket_name, session etc. 
     # original in image_processor.py
     designs_bucket = os.environ['DESIGNS_BUCKET']
