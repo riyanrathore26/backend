@@ -1,0 +1,19 @@
+
+{
+  "version": 1,
+  "aws_region": "ap-south-1",
+
+  "lambdas": [
+    {
+      "id": "large_image_uploader",
+      "folder": "large_image_uploader",
+      "function_name": {
+        "dev": "largeImageUploader-test",
+        "prod": "loomer-image-uploader-prod"
+      },
+      "handler": "lambda_function.lambda_handler",
+      "deployment_type": "zip",
+      "enabled": true
+    }
+  ]
+}
