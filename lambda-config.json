@@ -9,7 +9,7 @@
       "folder": "large_image_uploader",
       "function_name": {
         "dev": "largeImageUploader-test",
-        "prod": "loomer-image-uploader-prod"
+        "prod": "largeImageUploader"
       },
       "handler": "lambda_function.lambda_handler",
       "deployment_type": "zip",
