@@ -5,7 +5,7 @@
 
   "lambdas": [
     {
-      "id": "large_image_uploader",
+      "id": "large_image_uploader update",
       "folder": "large_image_uploader",
       "function_name": {
         "dev": "largeImageUploader-test",
